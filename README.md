@@ -1,79 +1,85 @@
-# 📖 考研教材 PDF 去水印工具
+# textbook-pdf-cleaner
 
-> **专为中文扫描版教材设计** | 一键去除页脚文字水印 + 图片水印层
+Remove watermark layers from scanned PDF textbooks.  
+Designed for Chinese exam-prep PDFs shared via cloud drives.
 
-**✅ 正文扫描图无损保留 | ❌ 页脚水印+透明水印层全部清除**
+## What it can do
 
----
+| Supported | Not supported |
+|-----------|---------------|
+| ✅ BT...ET footer text ("共享资料", "bilibili.com") | ❌ Watermark burned into the scanned image itself |
+| ✅ Artifact / Watermark tagged form layers | ❌ Watermark as background image / tiled pattern |
+| ✅ Corner QR code / logo (50-400px at page edges) | ❌ Watermark drawn with vector paths |
+| ✅ Clickable annotation links over QR area | ❌ Watermark embedded in /BG or /SMask |
 
-## 🎯 适用场景
+The tool parses the PDF content stream per page and removes specific drawing commands.
+If the watermark is part of the original scanned image (not a separate layer), it cannot be removed.
 
-- 考研 **408 计算机** 教材扫描版（王道等）
-- 考研 **数学一/二/三** 辅导书 PDF
-- 考研 **英语** 真题/阅读 PDF
-- 各类 **电子书/讲义** 扫描版 PDF
+## How it works
 
-> 市面上常见的「共享资料」「仅供内部使用」「商家广告二维码」「bilibili.com」等页脚水印均支持
+```
+Page content stream:
+  q ... cm /ContentImage Do Q    ← scanned textbook (keep)
+  BT ... ET                      ← footer watermark text (remove)
+  /Artifact /Watermark ...       ← watermark form layer (remove)
+```
 
----
+Uses `pikepdf` for low-level PDF manipulation. No OCR, no image recognition.
+~2 minutes for a 316-page textbook (188 MB input).
 
-## 🚀 一分钟上手
+## Usage
 
-### 安装
+### One-shot (drag onto run.bat)
+
+Drag a PDF file onto `run.bat` and release.  
+Output: `{original_name}_clean.pdf` in the same folder.
+
+```bash
+python cleaner.py "path/to/file.pdf"
+```
+
+### Interactive mode (queue multiple files)
 
 ```bash
 pip install pikepdf
+python cleaner.py
 ```
 
-### 使用
-
-**方法一：拖放（推荐）**
-1. 把 PDF 文件拖到 `run.bat` 上松开
-2. 等待处理完成
-3. 同目录下生成 `原文件名_clean.pdf`
-
-**方法二：命令行**
-
-```bash
-python cleaner.py "D:\教材.pdf"
+```
+  PDF Watermark Cleaner
+  Step 1: Drag a PDF onto window -> Enter  (quote wraps path)
+  Step 2: Repeat step 1 for more files (optional).
+  Step 3: Press Enter (empty) to start batch processing.
+  Tip: paste path with quotes if Chinese chars fail.
+  Ctrl+C to abort  |  "exit" to quit.
 ```
 
----
-
-## ⚙️ 原理说明
-
-扫描版 PDF 每页的结构通常是：
+Output progresses as:
 
 ```
-页面内容流：
-  1. q ... cm /Im0 Do Q     ← 画扫描正文大图（保留）
-  2. BT ... ET              ← 画底部水印文字（删除）
-  3. /Artifact ... Fm0 ...  ← 画水印层图片  （删除）
+  [░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░] 0%   0/316  cleaned 0
+  [████████████████████░░░░░░░░░░░░░░░░░░░░] 50%  158/316 cleaned 158
+  [████████████████████████████████████████] 100% 316/316 cleaned 316
+  Saving output... (this may take a moment for large files)
+  Done! 316 pages -> xxx_clean.pdf (188 MB)
 ```
 
-本工具逐页读取内容流，**仅删除水印相关命令**，正文扫描图保持原样。
-使用 `pikepdf` 底层操作，不需 OCR 或图像识别，**速度极快**（316页 ≈ 2分钟）。
+The progress bar tracks page cleaning. "Saving output..." appears during PDF write,
+which can take tens of seconds for large files.
 
----
+## Requirements
 
-## 📦 文件说明
+- Python 3.8+
+- `pip install pikepdf`
 
-| 文件 | 用途 |
-|:----|:----|
-| `cleaner.py` | 核心脚本 |
-| `run.bat` | Windows 拖放启动 |
-| `requirements.txt` | 依赖：pikepdf |
+## Files
 
----
+| File | Purpose |
+|------|---------|
+| `cleaner.py` | Core script |
+| `run.bat` | Windows launcher (passes args to cleaner.py) |
+| `requirements.txt` | pikepdf dependency |
 
-## 🧪 帖主个人留用并已测试
-
-- ✅ 王道408扫描教材（316页，188MB）
-- ✅ 底部文字水印 + Artifact 水印层
-- ✅ 输出文件体积与原文件基本一致
-
----
-
-## 📝 License
+## License
 
 MIT

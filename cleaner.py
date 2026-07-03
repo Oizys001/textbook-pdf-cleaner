@@ -1,122 +1,282 @@
 # -*- coding: utf-8 -*-
 """
-考研教材PDF去水印工具 / Textbook PDF Watermark Cleaner
-
-自动识别并移除扫描版PDF中的两种水印：
-  1. 底部文字水印（"共享资料"、"bilibili.com" 等页脚文字）
-  2. Artifact 水印层（标记为 Watermark 的图片叠加层）
-
-适用场景：考研408/数学/英语扫描教材、电子书、讲义
-原理：pikepdf 逐页分析内容流，仅过滤水印命令，正文扫描图无损保留
-
-用法：
-  直接把PDF文件拖到 run.bat 上松开
-  或命令行：python cleaner.py "D:\教材.pdf"
+PDF textbook watermark cleaner.
+Drag files or paste paths, press Enter to start, Esc to abort.
 """
 
-import sys
-import os
+import sys, os, time, signal
 import pikepdf
+
+# ===== Config =====
+PROGRESS_WIDTH = 40
+pending_files = []
+abort_flag = False
+
+
+def signal_handler(sig, frame):
+    global abort_flag
+    abort_flag = True
+    print('\n\n[ABORT] Finishing current file...')
+
+
+signal.signal(signal.SIGINT, signal_handler)
+
+
+def progress_bar(current, total, cleaned, force_newline=False):
+    if total == 0:
+        return
+    ratio = current / total
+    filled = int(ratio * PROGRESS_WIDTH)
+    bar = '█' * filled + '░' * (PROGRESS_WIDTH - filled)
+    pct = int(ratio * 100)
+    end = '\n' if force_newline else '\r'
+    print(f'  [{bar}] {pct}%  {current}/{total}  cleaned {cleaned}', end=end, flush=True)
+
+
+def is_corner_stamp(obj):
+    try:
+        w = int(obj.get('/Width', 0))
+        h = int(obj.get('/Height', 0))
+        return 50 < w < 400 and 50 < h < 400
+    except Exception:
+        return False
 
 
 def clean_pdf(inpath, outpath):
-    """清理PDF中的水印"""
+    global abort_flag
     pdf = pikepdf.open(inpath)
     total = len(pdf.pages)
     cleaned = 0
+    watermark_images = set()
 
-    print(f'共 {total} 页，开始处理...')
+    for page in pdf.pages:
+        res = page.get('/Resources')
+        if not res:
+            continue
+        xobj = res.get('/XObject')
+        if not xobj:
+            continue
+        for name in xobj:
+            obj = xobj[name]
+            if str(obj.get('/Subtype', '')) == '/Image' and is_corner_stamp(obj):
+                watermark_images.add(str(name))
+
+    wm_names = list(watermark_images)
+    print(f'  Processing {total} pages...')
+    progress_bar(0, total, 0, force_newline=True)
+    last_log = -1
 
     for i, page in enumerate(pdf.pages):
+        if abort_flag:
+            print(f'\n  Aborting at page {i+1}...')
+            pdf.close()
+            if os.path.exists(outpath):
+                try:
+                    os.remove(outpath)
+                except:
+                    pass
+            return -1, i  # signal abort
+
+        annots = page.get('/Annots')
+        if annots:
+            to_keep = []
+            for a in annots:
+                rect = a.get('/Rect', None)
+                keep = True
+                if rect:
+                    x0, y0, x1, y1 = [float(v) for v in rect]
+                    if x0 > 300 and y1 < 100:
+                        keep = False
+                if keep:
+                    to_keep.append(a)
+            if len(to_keep) < len(annots):
+                page.Annots = pdf.make_indirect(pikepdf.Array(to_keep))
+
         contents_obj = page.get('/Contents')
         if not contents_obj:
+            progress_bar(i + 1, total, cleaned)
             continue
 
         try:
             raw = bytes(contents_obj)
         except Exception:
+            progress_bar(i + 1, total, cleaned)
             continue
 
         content = raw.decode('utf-8', errors='ignore')
         original = content
         new_lines = []
-        skip = False       # 跳过 BT...ET 文本水印
-        skip2 = False      # 跳过 Artifact/Watermark 层
+        in_text = False
+        skip_art = False
+        art_q = 0
 
         for line in content.split('\n'):
             s = line.strip()
-
             if s == 'BT':
-                skip = True
+                in_text = True
                 continue
             if s == 'ET':
-                skip = False
+                in_text = False
                 continue
-
             if '/Artifact' in s and '/Watermark' in s:
-                skip2 = True
+                skip_art = True
+                art_q = 1
                 continue
-            if s == 'EMC' and skip2:
-                skip2 = False
+            if skip_art:
+                if s == 'q':
+                    art_q += 1
+                elif s == 'Q':
+                    art_q -= 1
+                    if art_q <= 0:
+                        skip_art = False
                 continue
-
-            if not skip and not skip2:
+            if any(w in s for w in wm_names) and 'Do' in s:
+                continue
+            if not in_text:
                 new_lines.append(line)
 
         new_content = '\n'.join(new_lines)
-        if new_content == original:
-            continue
+        if new_content != original:
+            page.Contents = pdf.make_stream(new_content.encode('utf-8'))
+            cleaned += 1
 
-        page.Contents = pdf.make_stream(new_content.encode('utf-8'))
-        cleaned += 1
+        progress_bar(i + 1, total, cleaned)
+        pct = (i + 1) * 100 // total
+        if pct >= 10 and pct % 10 == 0 and pct != last_log:
+            progress_bar(i + 1, total, cleaned, force_newline=True)
+            last_log = pct
 
-        # 进度显示（每50页或最后一页）
-        if (i + 1) % 50 == 0 or i == total - 1:
-            print(f'  进度: {i+1}/{total} 页 (已清理 {cleaned} 页)', end='\r')
-
-    print()
-    pdf.save(outpath, compress_streams=True)
+    print('  Saving output... (this may take a moment for large files)', flush=True)
+    # Save: write to tmp then replace (avoids pikepdf rename issues)
+    import tempfile, shutil, stat
+    tmp = outpath + '.tmp_save'
+    pdf.save(tmp, compress_streams=True)
     pdf.close()
-    return cleaned, total
+    if os.path.exists(outpath):
+        # Try to remove the old file (may be open in viewer)
+        try:
+            os.chmod(outpath, stat.S_IWRITE)
+            os.remove(outpath)
+        except PermissionError:
+            # If locked, overwrite via temp
+            tmp2 = outpath + '.new'
+            shutil.copy2(tmp, tmp2)
+            os.remove(tmp)
+            os.replace(tmp2, outpath)
+            return 0, cleaned
+    shutil.move(tmp, outpath)
+    return 0, cleaned
 
 
-if __name__ == '__main__':
-    if len(sys.argv) < 2:
-        print('用法：直接把PDF文件拖到 run.bat 上松开')
-        print('  或：python cleaner.py "D:\\教材.pdf"')
-        input('\n按 Enter 退出...')
-        sys.exit(1)
+def process_file(fp):
+    global abort_flag
+    abort_flag = False
 
-    filepath = sys.argv[1]
-    if not os.path.exists(filepath):
-        print(f'错误：找不到文件 {filepath}')
-        input('按 Enter 退出...')
-        sys.exit(1)
-    if not filepath.lower().endswith('.pdf'):
-        print('错误：只支持 PDF 格式')
-        input('按 Enter 退出...')
-        sys.exit(1)
+    if not os.path.exists(fp) or not fp.lower().endswith('.pdf'):
+        print(f'\n  [SKIP] Not a PDF: {os.path.basename(fp)}')
+        return
 
-    base, ext = os.path.splitext(filepath)
-    output_path = base + '_clean' + ext
+    base, ext = os.path.splitext(fp)
+    out = base + '_clean' + ext
 
-    print(f'📄 输入: {os.path.basename(filepath)}')
-    print('=' * 40)
+    print(f'\n>>> {os.path.basename(fp)}')
+    print(f'    Size: {os.path.getsize(fp)/1024/1024:.0f} MB')
 
     try:
-        cleaned, total = clean_pdf(filepath, output_path)
-        size_mb = os.path.getsize(output_path) / 1024 / 1024
-        print('=' * 40)
-        print(f'✅ 完成！共处理 {total} 页')
-        print(f'   清理水印: {cleaned} 页')
-        print(f'   输出文件: {os.path.basename(output_path)} ({size_mb:.0f} MB)')
-        print(f'   原始大小: {os.path.getsize(filepath)/1024/1024:.0f} MB')
-        if cleaned == 0:
-            print('\n⚠️ 没有检测到已知水印模式。')
-            print('  水印可能已嵌入图片中，或使用了不同格式。')
+        result, cleaned = clean_pdf(fp, out)
+        if result == -1:
+            print(f'    [ABORTED] Partial output deleted.')
+            return
+        mb = os.path.getsize(out) / 1024 / 1024
+        print(f'    Done: {cleaned} pages  ->  {os.path.basename(out)} ({mb:.0f} MB)')
     except Exception as e:
-        print(f'❌ 处理失败: {e}')
-        input('\n按 Enter 退出...')
-        sys.exit(1)
+        print(f'    [ERROR] {e}')
 
-    input('\n按 Enter 退出...')
+
+# ===== Main =====
+if __name__ == '__main__':
+    # Collect files from command line
+    if len(sys.argv) > 1:
+        # CLI mode: process directly, no interaction
+        files = sys.argv[1:]
+        total = len(files)
+        success = 0
+        for idx, f in enumerate(files):
+            print(f'--- [{idx+1}/{total}] ---')
+            process_file(f)
+            if abort_flag:
+                break
+            success += 1
+        print(f'\nDone. {success}/{total} files processed.')
+        sys.exit(0)
+
+    pending_files = []
+    print('=' * 55)
+    print('  PDF Watermark Cleaner')
+    print('  Step 1: Drag a PDF onto window -> Enter  (quote wraps path)')
+    print('  Step 2: Repeat step 1 for more files (optional).')
+    print('  Step 3: Press Enter (empty) to start batch processing.')
+    print('  Tip: paste path with quotes if Chinese chars fail.')
+    print('  Ctrl+C to abort  |  "exit" to quit.')
+    print('=' * 55)
+
+    while True:
+        if pending_files:
+            print(f'\n{pending_files} file(s) queued.')
+            for i, f in enumerate(pending_files):
+                print(f'  [{i+1}] {os.path.basename(f)}')
+        else:
+            print('\nWaiting for files...')
+
+        inp = input('\n> ').strip()
+
+        if inp == 'exit' or inp == 'quit':
+            print('Bye.')
+            break
+
+        if not inp:
+            if not pending_files:
+                continue  # empty Enter + no files = keep waiting
+            # empty Enter + has files = start processing
+            pass
+
+        if inp:
+            added = 0
+            # Try raw path first (simple drag / paste)
+            raw = inp.strip('"\'')
+            if os.path.exists(raw) and raw.lower().endswith('.pdf'):
+                pending_files.append(raw)
+                added += 1
+            else:
+                # Multi-file drag: shlex handles quoted paths with spaces
+                import shlex
+                try:
+                    for c in shlex.split(inp):
+                        c2 = c.strip('"\'')
+                        if os.path.exists(c2) and c2.lower().endswith('.pdf'):
+                            pending_files.append(c2)
+                            added += 1
+                except:
+                    pass
+            if added == 0:
+                print(f'  Not found or not PDF: {inp[:80]}')
+            continue
+
+        if not pending_files:
+            continue
+
+        # User pressed Enter - start processing
+        total = len(pending_files)
+        success = 0
+        for idx, f in enumerate(pending_files):
+            print(f'\n--- [{idx+1}/{total}] ---')
+            process_file(f)
+            if abort_flag:
+                print(f'\nAborted by user. {success}/{idx+1} files completed.')
+                break
+            success += 1
+
+        pending_files = []
+        print('\n' + '=' * 50)
+        print('All done! Drag more files or close the window.')
+        print('=' * 50)
